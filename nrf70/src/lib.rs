@@ -2,6 +2,7 @@
 
 mod arena;
 mod platform;
+mod sae;
 mod spi;
 pub use arena::Arena;
 pub use embassy_net_driver_channel::Device as EthernetDevice;
@@ -201,8 +202,8 @@ pub enum Mfp {
     Optional,
     Required,
 }
-/// A WPA2 passphrase (8..=63 bytes). The bytes are zeroized on drop and are
-/// never exposed through `Debug`/`defmt`.
+/// A WPA2 passphrase or WPA3 password (8..=63 bytes). The bytes are zeroized
+/// on drop and are never exposed through `Debug`/`defmt`.
 pub struct PassphraseBuf {
     bytes: [u8; 63],
     len: u8,
@@ -233,7 +234,8 @@ impl Drop for PassphraseBuf {
 pub enum Credential {
     Open,
     Passphrase(PassphraseBuf),
-    /// A raw 32-byte PMK (the PBKDF2 output for WPA2-Personal).
+    /// A raw 32-byte PMK (the PBKDF2 output for WPA2-Personal). WPA3's SAE
+    /// has no use for one, so this cannot join an AP that offers only SAE.
     Psk([u8; 32]),
 }
 impl Drop for Credential {
@@ -293,13 +295,14 @@ pub enum Error {
     NotConnected,
     /// No scanned AP matched the requested SSID (and BSSID, when given).
     NotFound,
-    /// No matching display-scan candidate fits the credential. WPA3-labelled
-    /// candidates are checked for WPA2 transition mode during the connect
-    /// scan; SAE-only RSN rejection is reported as `HandshakeFailed`.
+    /// No matching display-scan candidate fits the credential. What the AP
+    /// really offers is only read during the connect scan; its ruling the
+    /// credential or the MFP policy out is reported as `HandshakeFailed`.
     IncompatibleSecurity,
-    /// The 4-way handshake failed; the 802.11 reason code is reported through
-    /// an accompanying `LinkEvent::Down` (emitted even when the net link
-    /// never rose during the attempt).
+    /// SAE authentication or the 4-way handshake failed, as either does with
+    /// a wrong password; the 802.11 reason code is reported through an
+    /// accompanying `LinkEvent::Down` (emitted even when the net link never
+    /// rose during the attempt).
     HandshakeFailed,
     Timeout,
 }
@@ -693,8 +696,10 @@ impl Wifi<'_> {
         Ok((ap.bssid, frequency_mhz, ap.security))
     }
     /// `Ok(())` means the link is usable: open networks complete on link-up,
-    /// secured ones (WPA2-Personal CCMP) once the 4-way handshake authorizes
-    /// the controlled port. Credential bytes are zeroized on every path.
+    /// secured ones (WPA2- and WPA3-Personal) once the 4-way handshake
+    /// authorizes the controlled port. An AP that offers a PSK AKM is joined
+    /// with it, and with SAE otherwise. Credential bytes are zeroized on
+    /// every path.
     pub async fn connect(&self, request: ConnectRequest) -> Result<(), Error> {
         if request.ssid.is_empty() {
             return Err(Error::InvalidRequest);
@@ -733,13 +738,13 @@ impl Wifi<'_> {
             ssid_len: request.ssid.len() as u8,
             bssid,
             frequency_mhz,
+            // Beyond open or not, this is only a label: the C connect scan
+            // reads what the AP offers from its RSN IE.
             security: match security {
                 Security::Open => nrf70_sys::Security::Open,
-                // Display scans label transition-mode APs as WPA3 too. Ask
-                // the C connect scan to inspect their RSN IE for PSK support;
-                // it must reject SAE-only APs before association.
-                Security::Wpa2Personal | Security::Wpa3Sae => nrf70_sys::Security::Wpa2Psk,
+                Security::Wpa2Personal => nrf70_sys::Security::Wpa2Psk,
                 Security::Wpa2Sha256 => nrf70_sys::Security::Wpa2PskSha256,
+                Security::Wpa3Sae => nrf70_sys::Security::Wpa3Sae,
                 Security::Other => return Err(Error::IncompatibleSecurity),
             },
             mfp: match request.mfp {

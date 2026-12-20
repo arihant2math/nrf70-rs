@@ -38,14 +38,16 @@ PRELUDE = r"""
 #define TIMER_SLOTS 16u
 #define SUPP_ELOOP_SLOTS 4u
 enum conn_state {
-    CONN_IDLE, CONN_DERIVE, CONN_SCAN_START, CONN_SCAN_WAIT, CONN_AUTH_START,
-    CONN_AUTH_WAIT, CONN_SUPP_SETUP, CONN_ASSOC_WAIT, CONN_HANDSHAKE, CONN_AUTHORIZED
+    CONN_IDLE, CONN_SCAN_START, CONN_SCAN_WAIT, CONN_DERIVE, CONN_AUTH_START,
+    CONN_AUTH_WAIT, CONN_SAE, CONN_SUPP_SETUP, CONN_ASSOC_WAIT, CONN_HANDSHAKE, CONN_AUTHORIZED
 };
 struct tasklet_slot { uint8_t used, pending; };
 struct timer_slot { uint8_t used, armed; uint32_t deadline; };
 struct supp_timeout { uint8_t used; uint32_t deadline_us; };
 struct conn_ctx {
     uint8_t state, scan_fetch, scan_done, auth_ok, auth_fail, assoc_ok, assoc_fail, teardown;
+    uint8_t sae_wait, sae_rx_count;
+    uint32_t sae_deadline;
 };
 static struct tasklet_slot tasklets[TASKLET_SLOTS];
 static struct timer_slot timers[TIMER_SLOTS];
@@ -95,7 +97,7 @@ int main(void) {
     tasklets[15].used = 0; assert(NEXT == NRF70_FACADE_NO_DEADLINE);
 
     /* Connect states that act immediately... */
-    static const uint8_t active[] = {CONN_DERIVE, CONN_SCAN_START, CONN_AUTH_START,
+    static const uint8_t active[] = {CONN_DERIVE, CONN_SCAN_START, CONN_AUTH_START, CONN_SAE,
                                      CONN_SUPP_SETUP};
     for (unsigned i = 0; i < sizeof(active); i++) {
         reset(); conn.state = active[i]; assert(NEXT == 0);
@@ -111,6 +113,12 @@ int main(void) {
     reset(); conn.state = CONN_SCAN_WAIT; conn.scan_done = 1; assert(NEXT == 0);
     reset(); conn.state = CONN_AUTH_WAIT; conn.auth_ok = 1; assert(NEXT == 0);
     reset(); conn.state = CONN_AUTH_WAIT; conn.auth_fail = 1; assert(NEXT == 0);
+    /* SAE computes until it waits for the AP's frame, and not for long. */
+    reset(); conn.state = CONN_SAE; conn.sae_wait = 1; conn.sae_deadline = 4000;
+    assert(NEXT == 3000);
+    conn.sae_rx_count = 1; assert(NEXT == 0);
+    conn.sae_rx_count = 0; conn.auth_fail = 1; assert(NEXT == 0);
+    conn.auth_fail = 0; clock_us = 4000; assert(NEXT == 0);
     reset(); conn.state = CONN_ASSOC_WAIT; conn.assoc_ok = 1; assert(NEXT == 0);
     reset(); conn.state = CONN_ASSOC_WAIT; conn.assoc_fail = 1; assert(NEXT == 0);
     reset(); conn.state = CONN_HANDSHAKE; eapol_count = 1; assert(NEXT == 0);

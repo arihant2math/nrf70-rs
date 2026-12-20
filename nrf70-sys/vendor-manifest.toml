@@ -21,8 +21,8 @@ license = "BSD-3-Clause (selected source files)"
 url = "https://github.com/zephyrproject-rtos/hostap.git"
 commit = "d467a115b8fc20b8b7120937cb1d445dacebc6a1"
 license = "BSD-3-Clause (project COPYING; per-file 'terms of the BSD license' notices, checked at build time)"
-subset = "STA-only WPA2-Personal supplicant: rsn_supp/{wpa,wpa_ie,pmksa_cache}, common/{wpa_common,ieee802_11_common}, utils/{common,wpabuf}, crypto/{sha1*,sha256*,aes-internal*,aes-unwrap,aes-omac1}"
-compile_defines = ["CONFIG_NO_STDOUT_DEBUG", "CONFIG_NO_WPA_MSG", "CONFIG_NO_HOSTAPD_LOGGER", "CONFIG_NO_RANDOM_POOL", "CONFIG_NO_RC4", "CONFIG_NO_TKIP", "CONFIG_CRYPTO_INTERNAL", "CONFIG_FIPS"]
+subset = "STA-only WPA2/WPA3-Personal 4-way handshake: rsn_supp/{wpa,wpa_ie,pmksa_cache}, common/{wpa_common,ieee802_11_common}, utils/{common,wpabuf}, crypto/{sha1*,sha256*,aes-internal*,aes-unwrap,aes-omac1}"
+compile_defines = ["CONFIG_NO_STDOUT_DEBUG", "CONFIG_NO_WPA_MSG", "CONFIG_NO_HOSTAPD_LOGGER", "CONFIG_NO_RANDOM_POOL", "CONFIG_NO_RC4", "CONFIG_CRYPTO_INTERNAL", "CONFIG_FIPS", "CONFIG_SAE"]
 archive = "nrf70_supplicant (second cc archive; libc calls interposed to nrf70_os_*)"
 
 [zephyr_coex]

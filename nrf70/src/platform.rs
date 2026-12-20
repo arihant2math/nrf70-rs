@@ -1,5 +1,6 @@
-use crate::Arena;
+use crate::{Arena, sae::Sae};
 use core::{cell::UnsafeCell, ffi::c_char};
+use nrf70_sys::{MAX_SAE_FRAME_LEN, SaeStep};
 
 /// Synchronous nRF7002 SPI/GPIO backend. It is owned for the lifetime of the driver.
 /// Implementations must enforce the board's IOVDD/BUCKEN sequence in `power_on/off`.
@@ -19,8 +20,8 @@ pub trait Bus {
     fn power_status(&mut self) -> Result<i32, Self::Error>;
     fn delay_us(&mut self, delay: u32);
     fn now_us(&self) -> u32;
-    /// Sole entropy source for the WPA2 EAPOL-Key SNonce: MUST be backed by a
-    /// cryptographically secure TRNG, or the 4-way handshake is breakable.
+    /// Sole entropy source for the EAPOL-Key SNonce and SAE's secrets: MUST
+    /// be backed by a cryptographically secure TRNG, or both are breakable.
     fn random_u8(&mut self) -> u8;
     fn host_irq_active(&self) -> bool;
     /// Records a message supplied by the C facade.
@@ -55,6 +56,8 @@ fn word_aligned(address: u32, buffer: &[u8]) -> bool {
 pub struct Platform<B, const ARENA: usize> {
     bus: UnsafeCell<B>,
     arena: &'static Arena<ARENA>,
+    /// The SAE exchange of a connect in progress.
+    sae: UnsafeCell<Option<Sae>>,
 }
 unsafe impl<B: Send, const N: usize> Sync for Platform<B, N> {}
 impl<B, const N: usize> Platform<B, N> {
@@ -63,6 +66,7 @@ impl<B, const N: usize> Platform<B, N> {
         Self {
             bus: UnsafeCell::new(bus),
             arena,
+            sae: UnsafeCell::new(None),
         }
     }
     pub fn arena(&self) -> &Arena<N> {
@@ -75,6 +79,11 @@ impl<B: Bus + Send, const N: usize> Platform<B, N> {
     #[allow(clippy::mut_from_ref)]
     fn bus(&self) -> &mut B {
         unsafe { &mut *self.bus.get() }
+    }
+    // SAFETY: as for the bus.
+    #[allow(clippy::mut_from_ref)]
+    fn sae(&self) -> &mut Option<Sae> {
+        unsafe { &mut *self.sae.get() }
     }
     pub(crate) fn now_us_for_runner(&self) -> u32 {
         self.bus().now_us()
@@ -143,5 +152,28 @@ unsafe impl<B: Bus + Send, const N: usize> nrf70_sys::Platform for Platform<B, N
     }
     unsafe fn fatal(&self, r: i32, m: *const c_char) {
         unsafe { self.bus().fatal(r, m) }
+    }
+    fn sae_start(
+        &self,
+        password: &[u8],
+        ssid: &[u8],
+        own: [u8; 6],
+        peer: [u8; 6],
+        h2e: bool,
+    ) -> bool {
+        *self.sae() = Sae::new(password, ssid, own, peer, h2e);
+        self.sae().is_some()
+    }
+    fn sae_step(&self, rx: &[u8], out: &mut [u8; MAX_SAE_FRAME_LEN]) -> Option<SaeStep> {
+        let bus = self.bus();
+        let mut random = |bytes: &mut [u8]| bytes.fill_with(|| bus.random_u8());
+        let step = self.sae().as_mut()?.step(rx, &mut random, out);
+        if matches!(step, None | Some(SaeStep::Done)) {
+            self.sae_stop()
+        }
+        step
+    }
+    fn sae_stop(&self) {
+        *self.sae() = None
     }
 }

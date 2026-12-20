@@ -1,7 +1,7 @@
 # nrf70
 
 `no_std` system-mode nRF7002 driver with an embassy-net data plane and a
-WPA2-Personal supplicant.
+WPA2- and WPA3-Personal supplicant.
 
 ```rust,ignore
 let (wifi, runner, device, host_irq) =

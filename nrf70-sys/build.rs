@@ -41,8 +41,9 @@ const SOURCES: &[&str] = &[
     "nrf_wifi/hw_if/hal/src/system/hal_api.c",
 ];
 
-/// Minimal STA-only WPA2-PSK/CCMP subset (verified by compile + nm closure).
-/// Everything else (AP, P2P, WPS, EAP, WEP, TKIP, SAE, FT, sockets, files,
+/// Minimal STA-only personal subset: the 4-way handshake for the PSK and SAE
+/// AKMs (verified by compile + nm closure). SAE's authentication is the
+/// host's. Everything else (AP, P2P, WPS, EAP, WEP, FT, sockets, files,
 /// config parsing) stays compiled out via the absence of its CONFIG_* define.
 const HOSTAP_SOURCES: &[&str] = &[
     "src/rsn_supp/wpa.c",
@@ -51,8 +52,8 @@ const HOSTAP_SOURCES: &[&str] = &[
     "src/common/wpa_common.c",
     "src/common/ieee802_11_common.c",
     "src/utils/common.c",
-    // Referenced by ieee802_11_common.c paths unreachable for WPA2-PSK, but
-    // needed to satisfy the nm closure.
+    // Referenced by ieee802_11_common.c paths unreachable for this subset,
+    // but needed to satisfy the nm closure.
     "src/utils/wpabuf.c",
     "src/crypto/sha1.c",
     "src/crypto/sha1-internal.c",
@@ -70,16 +71,18 @@ const HOSTAP_SOURCES: &[&str] = &[
 
 /// hostap feature defines. CONFIG_FIPS drops the hmac_md5 EAPOL-MIC legacy
 /// path (its only other effect in this subset is RC4 code already dead under
-/// CONFIG_NO_RC4). Never define CONFIG_NO_WPA, IEEE8021X_EAPOL, or __ZEPHYR__.
+/// CONFIG_NO_RC4). A TKIP pairwise cipher needs both, so TKIP only serves as
+/// the group cipher of WPA/WPA2 mixed mode. Never define CONFIG_NO_WPA,
+/// IEEE8021X_EAPOL, or __ZEPHYR__.
 const HOSTAP_DEFINES: &[&str] = &[
     "CONFIG_NO_STDOUT_DEBUG",
     "CONFIG_NO_WPA_MSG",
     "CONFIG_NO_HOSTAPD_LOGGER",
     "CONFIG_NO_RANDOM_POOL",
     "CONFIG_NO_RC4",
-    "CONFIG_NO_TKIP",
     "CONFIG_CRYPTO_INTERNAL",
     "CONFIG_FIPS",
+    "CONFIG_SAE",
 ];
 
 /// libc symbols the hostap subset references, interposed to nrf70_os_* like
@@ -775,7 +778,7 @@ fn main() {
             };
         }
 
-        // Second archive: the hostap WPA2-PSK subset plus supplicant.c, which
+        // Second archive: the hostap subset plus supplicant.c, which
         // needs the same defines and shim headers. facade.c never sees hostap
         // headers.
         let hostap = vendor.join("hostap");

@@ -9,7 +9,8 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-source = (Path(__file__).resolve().parent.parent / "src/facade.c").read_text()
+src = Path(__file__).resolve().parent.parent / "src"
+source = (src / "facade.c").read_text()
 start = source.index("struct conn_rsn_info {")
 end = source.index("/* Called at process() top level", start)
 parser = source[start:end]
@@ -21,19 +22,21 @@ int main(void) {
                     2,0, 0,15,172,2, 0,15,172,8, 128,0};
     struct conn_rsn_info r;
     assert(conn_parse_rsn(ie,sizeof(ie),&r)==0);
-    assert(r.has_psk && !r.has_psk_sha256 && r.mfpc && !r.mfpr);
-    assert(r.group_ccmp && r.pairwise_ccmp);
+    assert(r.has_psk && !r.has_psk_sha256 && r.has_sae && r.mfpc && !r.mfpr);
+    assert(r.group_ccmp && !r.group_tkip && r.pairwise_ccmp);
     /* SAE-only must never become PSK merely due to a scan label. */
     ie[19]=8;
     assert(conn_parse_rsn(ie,sizeof(ie),&r)==0);
-    assert(!r.has_psk && !r.has_psk_sha256);
+    assert(!r.has_psk && !r.has_psk_sha256 && r.has_sae);
     ie[19]=6;
     assert(conn_parse_rsn(ie,sizeof(ie),&r)==0);
     assert(!r.has_psk && r.has_psk_sha256);
     ie[19]=2;
-    /* Unsupported ciphers remain incompatible. */
+    /* WPA/WPA2 mixed mode has a TKIP group cipher; others remain incompatible. */
     ie[7]=2;
-    assert(conn_parse_rsn(ie,sizeof(ie),&r)==0 && !r.group_ccmp);
+    assert(conn_parse_rsn(ie,sizeof(ie),&r)==0 && !r.group_ccmp && r.group_tkip);
+    ie[7]=1;
+    assert(conn_parse_rsn(ie,sizeof(ie),&r)==0 && !r.group_ccmp && !r.group_tkip);
     ie[7]=4; ie[13]=2;
     assert(conn_parse_rsn(ie,sizeof(ie),&r)==0 && !r.pairwise_ccmp);
     ie[13]=4;
@@ -43,7 +46,7 @@ int main(void) {
     ie[8]=0; assert(conn_parse_rsn(ie,sizeof(ie),&r)!=0);
     ie[8]=1; ie[14]=255; assert(conn_parse_rsn(ie,sizeof(ie),&r)!=0);
     ie[14]=0; assert(conn_parse_rsn(ie,sizeof(ie),&r)!=0);
-    puts("RSN: transition mode, SAE-only, SHA256, ciphers and malformed input pass");
+    puts("RSN: transition mode, SAE-only, SHA256, mixed mode, ciphers and malformed input pass");
 }
 """
 
@@ -51,7 +54,8 @@ with tempfile.TemporaryDirectory() as directory:
     c = Path(directory) / "rsn.c"
     binary = Path(directory) / "rsn"
     c.write_text("#include <assert.h>\n#include <stdint.h>\n#include <string.h>\n"
-                 "#include <stdio.h>\n#define nrf70_os_memset memset\n" + parser + TEST)
+                 f"#include <stdio.h>\n#include \"{src / 'supplicant.h'}\"\n"
+                 "#define nrf70_os_memset memset\n" + parser + TEST)
     subprocess.run([os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror",
                     "-fsanitize=address,undefined", str(c), "-o", str(binary)], check=True)
     subprocess.run([str(binary)], check=True)

@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: BSD-3-Clause */
-/* WPA2-Personal supplicant: hostap wpa_sm session, os_ and libc shims, a
- * mini-eloop, and sliced PBKDF2. Compiled inside the hostap cc build with the
- * same defines. */
+/* WPA2- and WPA3-Personal supplicant: hostap wpa_sm session, os_ and libc
+ * shims, a mini-eloop, and sliced PBKDF2. Compiled inside the hostap cc build
+ * with the same defines. */
 #include "includes.h"
 #include "common.h"
 #include "common/defs.h"
@@ -15,7 +15,7 @@
 int nrf70_supp_errno; /* referenced by the shim <errno.h>; nothing reads it */
 
 /* libc interposers beyond the set facade.c provides. Referenced only by hostap
- * helper paths that are unreachable in the WPA2-PSK subset but must link. */
+ * helper paths that are unreachable in the personal subset but must link. */
 void *nrf70_os_memcpy(void *d, const void *s, size_t n);
 void *nrf70_os_memset(void *d, int v, size_t n);
 void nrf70_os_free(void *p);
@@ -337,14 +337,25 @@ static int supp_set_key(void *ctx, int link_id, enum wpa_alg alg, const u8 *addr
     (void)set_tx;
     (void)key_flag;
     if (alg == WPA_ALG_NONE) return 0; /* key removal is not forwarded */
-    if (alg != WPA_ALG_CCMP && alg != WPA_ALG_BIP_CMAC_128)
-        return -1; /* TKIP/GCMP/... are compiled out of this build */
+    uint32_t suite;
+    switch (alg) {
+    case WPA_ALG_TKIP:
+        suite = RSN_CIPHER_SUITE_TKIP;
+        break;
+    case WPA_ALG_CCMP:
+        suite = RSN_CIPHER_SUITE_CCMP;
+        break;
+    case WPA_ALG_BIP_CMAC_128:
+        suite = RSN_CIPHER_SUITE_AES_128_CMAC;
+        break;
+    default:
+        return -1; /* nothing nrf70_supp_start can set up uses the others */
+    }
     uint8_t is_mgmt = alg == WPA_ALG_BIP_CMAC_128;
     uint8_t pairwise =
         !is_mgmt && addr && os_memcmp_const(addr, supp_bssid, 6) == 0 && !(addr[0] & 1);
-    int32_t r = nrf70_supp_host_add_key(pairwise, pairwise ? addr : NULL, (uint8_t)key_idx,
-                                        is_mgmt ? 0x000FAC06u : 0x000FAC04u, key, (uint16_t)key_len,
-                                        seq, (uint16_t)seq_len, is_mgmt);
+    int32_t r = nrf70_supp_host_add_key(pairwise, pairwise ? addr : NULL, (uint8_t)key_idx, suite,
+                                        key, (uint16_t)key_len, seq, (uint16_t)seq_len, is_mgmt);
     return r ? -1 : 0;
 }
 static void *supp_get_network_ctx(void *ctx) {
@@ -394,11 +405,12 @@ static int supp_mlme_setprotection(void *ctx, const u8 *addr, int protection_typ
 }
 
 int32_t nrf70_supp_start(const uint8_t own_addr[6], const uint8_t bssid[6],
-                         const uint8_t pmk[NRF70_SUPP_PMK_LEN], uint8_t mfp, uint8_t akm_sha256,
-                         const uint8_t *ap_rsn_ie, uint16_t ap_rsn_ie_len, const uint8_t *ap_rsnxe,
-                         uint16_t ap_rsnxe_len, uint8_t *assoc_ie_out, uint16_t *assoc_ie_len) {
+                         const uint8_t pmk[NRF70_SUPP_PMK_LEN], uint8_t mfp, uint8_t akm,
+                         uint8_t group_cipher, uint8_t sae_h2e, const uint8_t *ap_rsn_ie,
+                         uint16_t ap_rsn_ie_len, const uint8_t *ap_rsnxe, uint16_t ap_rsnxe_len,
+                         uint8_t *assoc_ie_out, uint16_t *assoc_ie_len) {
     struct wpa_sm_ctx *ctx;
-    size_t ie_len;
+    size_t ie_len, rsnxe_len;
     if (supp_sm || !own_addr || !bssid || !pmk || !ap_rsn_ie || !ap_rsn_ie_len || !assoc_ie_out ||
         !assoc_ie_len)
         return -1;
@@ -428,9 +440,16 @@ int32_t nrf70_supp_start(const uint8_t own_addr[6], const uint8_t bssid[6],
     wpa_sm_set_param(supp_sm, WPA_PARAM_RSN_ENABLED, 1);
     wpa_sm_set_param(supp_sm, WPA_PARAM_PROTO, WPA_PROTO_RSN);
     wpa_sm_set_param(supp_sm, WPA_PARAM_PAIRWISE, WPA_CIPHER_CCMP);
-    wpa_sm_set_param(supp_sm, WPA_PARAM_GROUP, WPA_CIPHER_CCMP);
+    wpa_sm_set_param(supp_sm, WPA_PARAM_GROUP,
+                     group_cipher == NRF70_SUPP_CIPHER_TKIP ? WPA_CIPHER_TKIP : WPA_CIPHER_CCMP);
     wpa_sm_set_param(supp_sm, WPA_PARAM_KEY_MGMT,
-                     akm_sha256 ? WPA_KEY_MGMT_PSK_SHA256 : WPA_KEY_MGMT_PSK);
+                     akm == NRF70_SUPP_AKM_SAE          ? WPA_KEY_MGMT_SAE
+                     : akm == NRF70_SUPP_AKM_PSK_SHA256 ? WPA_KEY_MGMT_PSK_SHA256
+                                                        : WPA_KEY_MGMT_PSK);
+    /* The RSNXE says how SAE derived its password element, and the 4-way
+     * handshake checks that the AP saw it say so. */
+    wpa_sm_set_param(supp_sm, WPA_PARAM_SAE_PWE,
+                     sae_h2e ? SAE_PWE_HASH_TO_ELEMENT : SAE_PWE_HUNT_AND_PECK);
     wpa_sm_set_param(supp_sm, WPA_PARAM_MFP, mfp > 2 ? 0 : mfp);
     /* With MFP enabled the AP delivers an IGTK in msg3/group rekeys; the
      * management group cipher must be set or ieee80211w_set_keys() silently
@@ -441,7 +460,9 @@ int32_t nrf70_supp_start(const uint8_t own_addr[6], const uint8_t bssid[6],
     if (ap_rsnxe && ap_rsnxe_len && wpa_sm_set_ap_rsnxe(supp_sm, ap_rsnxe, ap_rsnxe_len)) goto fail;
     ie_len = *assoc_ie_len;
     if (wpa_sm_set_assoc_wpa_ie_default(supp_sm, assoc_ie_out, &ie_len)) goto fail;
-    *assoc_ie_len = (uint16_t)ie_len;
+    rsnxe_len = *assoc_ie_len - ie_len;
+    if (wpa_sm_set_assoc_rsnxe_default(supp_sm, assoc_ie_out + ie_len, &rsnxe_len)) goto fail;
+    *assoc_ie_len = (uint16_t)(ie_len + rsnxe_len);
     return 0;
 fail:
     nrf70_supp_stop();

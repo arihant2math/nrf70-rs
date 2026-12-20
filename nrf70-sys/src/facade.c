@@ -20,18 +20,23 @@
 #define EAPOL_MAX     640u
 #define CONN_IE_MAX   128u
 #define CONN_SCAN_ATTEMPTS 3u
+/* How long the AP has to answer an SAE frame. The RPU does not time this,
+ * and sending the frame again has not been seen to get one answered. */
+#define CONN_SAE_REPLY_US 2000000u
 
 /* Connect state machine. Steps advance only in nrf70_facade_process; FMAC
- * event callbacks merely set flags. Open networks skip DERIVE/SCAN/HANDSHAKE.
+ * event callbacks merely set flags. Open networks skip SCAN/DERIVE/HANDSHAKE,
+ * and the AP's RSN IE selects between DERIVE with AUTH and SAE.
  * EAPOL TX/RX use the normal FMAC data path as 0x888E Ethernet frames: this
  * nrf_wifi revision has no control-port TX command. */
 enum conn_state {
     CONN_IDLE = 0,
-    CONN_DERIVE,     /* sliced PBKDF2 passphrase -> PMK */
     CONN_SCAN_START, /* issue SCAN_CONNECT filtered to the target */
     CONN_SCAN_WAIT,  /* waiting for scan done + RSN IE capture */
+    CONN_DERIVE,     /* sliced PBKDF2 passphrase -> PMK */
     CONN_AUTH_START, /* issue open-system authenticate */
     CONN_AUTH_WAIT,
+    CONN_SAE,        /* SAE authenticate, computed by the host -> PMK */
     CONN_SUPP_SETUP, /* wpa_sm setup + associate */
     CONN_ASSOC_WAIT,
     CONN_HANDSHAKE, /* EAPOL 4-way/group handshake via wpa_sm */
@@ -75,12 +80,28 @@ struct eapol_slot {
     uint8_t src[6];
     uint8_t frame[EAPOL_MAX];
 };
+/* The body of an SAE Authentication frame from the AP, from its transaction
+ * sequence number on. */
+struct sae_frame {
+    uint16_t length;
+    uint8_t data[NRF70_FACADE_MAX_SAE_FRAME_LEN];
+};
 struct conn_ctx {
     uint8_t state, security, mfp, use_mfp, secured, ssid_len, have_bssid;
     uint8_t bssid[6], found_bssid[6];
     uint8_t ssid[NRF70_FACADE_MAX_SSID_LEN];
     uint16_t frequency;
+    /* Held until the AP's RSN IE settles what derives the PMK from it. */
+    uint8_t credential_kind, credential_len, credential[NRF70_FACADE_MAX_CREDENTIAL_LEN];
     uint8_t pmk[NRF70_SUPP_PMK_LEN];
+    /* The suite types, under 00-0F-AC, of the AKM and group cipher in use. */
+    uint8_t akm, group_cipher;
+    /* Whether SAE derives its password element by hash-to-element, whether it
+     * waits for a frame from the AP and until when, and the frames it has yet
+     * to see: an AP may send its confirm on the heels of its commit. */
+    uint8_t sae_h2e, sae_wait, sae_rx_count;
+    uint32_t sae_deadline;
+    struct sae_frame sae_rx[2];
     uint16_t rsn_ie_len, rsnxe_len, assoc_ie_len;
     uint8_t rsn_ie[CONN_IE_MAX], rsnxe[CONN_IE_MAX];
     uint8_t assoc_ie[NRF70_SUPP_ASSOC_IE_MAX];
@@ -183,6 +204,7 @@ static void fatal(int32_t reason, const char *msg) {
      * cleared here; wpa_sm teardown (which frees and zeroizes its own keys)
      * happens on the reset/deinit that follows every fatal. */
     nrf70_supp_clear_secrets();
+    secure_zero(conn.credential, sizeof(conn.credential));
     secure_zero(conn.pmk, sizeof(conn.pmk));
     if (platform && platform->fatal) platform->fatal(platform->context, reason, msg);
     struct nrf70_facade_event e = {
@@ -1057,11 +1079,29 @@ static uint16_t mlme_status(const struct nrf_wifi_umac_event_mlme *e, unsigned l
     const uint8_t *frame = (const uint8_t *)e->frame.frame;
     return (uint16_t)frame[offset] | ((uint16_t)frame[offset + 1] << 8);
 }
+/* Queues an Authentication frame for conn_step(), which alone can tell
+ * whether an SAE one's status is a failure. One of another algorithm, too
+ * long to be SAE's or one too many is dropped, as if lost on the air. */
+static void sae_rx(const struct nrf_wifi_umac_event_mlme *e, unsigned len) {
+    const uint8_t *frame = (const uint8_t *)e->frame.frame;
+    unsigned n = e->frame.frame_len;
+    if (len < offsetof(struct nrf_wifi_umac_event_mlme, frame.frame) + n ||
+        n - 26u > NRF70_FACADE_MAX_SAE_FRAME_LEN || frame[24] != 3u || frame[25] != 0u ||
+        conn.sae_rx_count == sizeof(conn.sae_rx) / sizeof(conn.sae_rx[0]))
+        return;
+    struct sae_frame *f = &conn.sae_rx[conn.sae_rx_count++];
+    f->length = (uint16_t)(n - 26u);
+    nrf70_os_memcpy(f->data, frame + 26, f->length);
+}
 static void auth_cb(void *vif, struct nrf_wifi_umac_event_mlme *e, unsigned int len) {
     (void)vif;
     uint16_t status = mlme_status(e, len, 28); /* 24-byte header, algorithm, transaction, status */
     log_diag("auth response: status=%u", (unsigned)status);
-    if (conn.state == CONN_AUTH_WAIT) {
+    if (conn.state == CONN_SAE && status != UINT16_MAX) {
+        sae_rx(e, len);
+        return;
+    }
+    if (conn.state == CONN_AUTH_WAIT || conn.state == CONN_SAE) {
         if (status == 0)
             conn.auth_ok = 1;
         else
@@ -1597,6 +1637,7 @@ int32_t nrf70_facade_scan_cancel(void) {
 }
 static uint8_t conn_stepping; /* sleep_ms() re-enters process(); never re-enter wpa_sm */
 static void conn_reset(void) {
+    if (platform && platform->sae_stop) platform->sae_stop(platform->context);
     secure_zero(&conn, sizeof(conn));
     secure_zero(eapol_slots, sizeof(eapol_slots));
     eapol_read = eapol_write = eapol_count = 0;
@@ -1616,14 +1657,15 @@ static void conn_fail(uint16_t reason) {
 }
 /* Bounded parse of the captured AP RSN IE (tag 48, body after the 2-byte
  * element header): version, group suite, pairwise list, AKM list (collecting
- * PSK / PSK-SHA256), optional RSN capabilities (MFPC/MFPR). Every read is
- * bounds-checked; returns non-zero on any malformed structure. Trailing
+ * PSK / PSK-SHA256 / SAE), optional RSN capabilities (MFPC/MFPR). Every read
+ * is bounds-checked; returns non-zero on any malformed structure. Trailing
  * fields (PMKID list, group mgmt suite) are ignored. */
 struct conn_rsn_info {
-    uint8_t has_psk, has_psk_sha256, group_ccmp, pairwise_ccmp, mfpc, mfpr;
+    uint8_t has_psk, has_psk_sha256, has_sae, group_ccmp, group_tkip, pairwise_ccmp, mfpc, mfpr;
 };
-static int rsn_suite_is_ccmp(const uint8_t *s) {
-    return s[0] == 0 && s[1] == 0x0f && s[2] == 0xac && s[3] == 4;
+/* Whether s is the suite of this type under 00-0F-AC. */
+static int rsn_suite_is(const uint8_t *s, uint8_t type) {
+    return s[0] == 0 && s[1] == 0x0f && s[2] == 0xac && s[3] == type;
 }
 static int conn_parse_rsn(const uint8_t *ie, uint16_t ie_len, struct conn_rsn_info *out) {
     nrf70_os_memset(out, 0, sizeof(*out));
@@ -1633,14 +1675,15 @@ static int conn_parse_rsn(const uint8_t *ie, uint16_t ie_len, struct conn_rsn_in
     if (((uint16_t)p[0] | ((uint16_t)p[1] << 8)) != 1u) return -1; /* RSN version */
     off = 2;
     if ((uint16_t)(len - off) < 4u) return -1; /* group data cipher suite */
-    out->group_ccmp = rsn_suite_is_ccmp(p + off);
+    out->group_ccmp = rsn_suite_is(p + off, NRF70_SUPP_CIPHER_CCMP);
+    out->group_tkip = rsn_suite_is(p + off, NRF70_SUPP_CIPHER_TKIP);
     off = (uint16_t)(off + 4u);
     if ((uint16_t)(len - off) < 2u) return -1;
     uint16_t pairwise_count = (uint16_t)p[off] | ((uint16_t)p[off + 1] << 8);
     off = (uint16_t)(off + 2u);
     if (!pairwise_count || pairwise_count > (uint16_t)((len - off) / 4u)) return -1;
     for (uint16_t i = 0; i < pairwise_count; i++)
-        if (rsn_suite_is_ccmp(p + off + i * 4u)) out->pairwise_ccmp = 1;
+        if (rsn_suite_is(p + off + i * 4u, NRF70_SUPP_CIPHER_CCMP)) out->pairwise_ccmp = 1;
     off = (uint16_t)(off + pairwise_count * 4u);
     if ((uint16_t)(len - off) < 2u) return -1;
     uint16_t akm_count = (uint16_t)p[off] | ((uint16_t)p[off + 1] << 8);
@@ -1648,12 +1691,9 @@ static int conn_parse_rsn(const uint8_t *ie, uint16_t ie_len, struct conn_rsn_in
     if (!akm_count || akm_count > (uint16_t)((len - off) / 4u)) return -1;
     for (uint16_t i = 0; i < akm_count; i++) {
         const uint8_t *s = p + off + i * 4u;
-        if (s[0] == 0x00 && s[1] == 0x0F && s[2] == 0xAC) {
-            if (s[3] == 2u)
-                out->has_psk = 1;
-            else if (s[3] == 6u)
-                out->has_psk_sha256 = 1;
-        }
+        if (rsn_suite_is(s, NRF70_SUPP_AKM_PSK)) out->has_psk = 1;
+        if (rsn_suite_is(s, NRF70_SUPP_AKM_PSK_SHA256)) out->has_psk_sha256 = 1;
+        if (rsn_suite_is(s, NRF70_SUPP_AKM_SAE)) out->has_sae = 1;
     }
     off = (uint16_t)(off + akm_count * 4u);
     if ((uint16_t)(len - off) >= 2u) {
@@ -1784,49 +1824,91 @@ void nrf70_supp_host_completed(uint8_t rekey) {
     enqueue_event(&e, 1);
 }
 
-/* Checks the AP's RSN IE against the connect policy and starts the
- * supplicant, filling the RSN fields of the association request. On failure
- * the connect attempt has already been failed. */
-static int conn_supp_start(struct nrf_wifi_umac_assoc_info *a) {
+/* Settles how to join the AP from its RSN IE, the connect policy and the
+ * credential, and moves on to deriving the PMK that way. On failure the
+ * connect attempt has been failed. */
+static void conn_select(void) {
     struct conn_rsn_info rsn;
+    uint8_t passphrase = conn.credential_kind == NRF70_FACADE_CREDENTIAL_PASSPHRASE;
     if (conn_parse_rsn(conn.rsn_ie, conn.rsn_ie_len, &rsn)) {
         conn_fail_ex(NRF70_FACADE_INVALID, 0);
-        return -1;
-    }
-    if (!rsn.group_ccmp || !rsn.pairwise_ccmp) {
-        log_msg(3, "connect: AP does not support the required CCMP ciphers");
+    } else if (!rsn.pairwise_ccmp || !(rsn.group_ccmp || rsn.group_tkip)) {
+        log_msg(3, "connect: AP does not support CCMP with a CCMP or TKIP group cipher");
         conn_fail(0);
-        return -1;
-    }
-    /* Required MFP needs MFPC; an AP with MFPR cannot be joined with MFP disabled. */
-    if ((conn.mfp == 2 && !rsn.mfpc) || (rsn.mfpr && conn.mfp == 0)) {
+    } else if ((conn.mfp == 2 && !rsn.mfpc) || (rsn.mfpr && conn.mfp == 0)) {
+        /* Required MFP needs MFPC; an AP with MFPR cannot be joined with MFP disabled. */
         conn_fail(0);
-        return -1;
-    }
-    if (!rsn.has_psk && !rsn.has_psk_sha256) {
-        log_msg(3, "connect: AP RSN offers no PSK AKM (SAE-only/enterprise unsupported)");
+    } else if (rsn.has_psk || rsn.has_psk_sha256) {
+        /* Mixed-AKM APs use plain PSK for interop; PSK-SHA256 only when the AP
+         * offers no other PSK AKM, and SAE only when it offers no PSK AKM. */
+        conn.akm = rsn.has_psk ? NRF70_SUPP_AKM_PSK : NRF70_SUPP_AKM_PSK_SHA256;
+        conn.security = rsn.has_psk ? NRF70_FACADE_SECURITY_WPA2_PSK
+                                    : NRF70_FACADE_SECURITY_WPA2_PSK_SHA256;
+        log_msg(1,
+                rsn.has_psk ? "connect: RSN accepts WPA2-PSK" : "connect: RSN accepts PSK-SHA256");
+        if (!passphrase) {
+            nrf70_os_memcpy(conn.pmk, conn.credential, NRF70_SUPP_PMK_LEN);
+            conn.state = CONN_AUTH_START;
+        } else if (nrf70_supp_pbkdf2_start(conn.credential, conn.credential_len, conn.ssid,
+                                           conn.ssid_len))
+            conn_fail(1);
+        else
+            conn.state = CONN_DERIVE;
+    } else if (rsn.has_sae && passphrase) {
+        conn.akm = NRF70_SUPP_AKM_SAE;
+        conn.security = NRF70_FACADE_SECURITY_WPA3_SAE;
+        /* The RSNXE's first octet has the SAE hash-to-element capability. */
+        conn.sae_h2e = conn.rsnxe_len >= 3u && (conn.rsnxe[2] & 0x20u);
+        log_msg(1, conn.sae_h2e ? "connect: RSN accepts SAE with hash-to-element"
+                                : "connect: RSN accepts SAE with hunting and pecking");
+        associated_frequency = conn.frequency;
+        if (!platform->sae_start || !platform->sae_step ||
+            platform->sae_start(platform->context, conn.credential, conn.credential_len,
+                                conn.ssid, conn.ssid_len, sta_mac, conn.found_bssid, conn.sae_h2e))
+            conn_fail(1);
+        else
+            conn.state = CONN_SAE;
+    } else {
+        log_msg(3, "connect: AP RSN offers no AKM the credential can be used with");
         conn_fail(0);
-        return -1;
     }
-    /* Mixed-AKM APs use plain PSK for interop; PSK-SHA256 only when the AP
-     * offers nothing else. */
-    uint8_t akm_sha256 = !rsn.has_psk;
-    log_msg(1, akm_sha256 ? "connect: RSN accepts PSK-SHA256" : "connect: RSN accepts WPA2-PSK");
-    conn.security =
-        akm_sha256 ? NRF70_FACADE_SECURITY_WPA2_PSK_SHA256 : NRF70_FACADE_SECURITY_WPA2_PSK;
+    secure_zero(conn.credential, sizeof(conn.credential));
+    conn.group_cipher = rsn.group_ccmp ? NRF70_SUPP_CIPHER_CCMP : NRF70_SUPP_CIPHER_TKIP;
+    /* Whether MFP is actually used for this association, not the policy. */
+    conn.use_mfp = conn.mfp == 2 || (conn.mfp == 1 && rsn.mfpc);
+}
+/* Sends an Authentication frame of this algorithm to the AP: an SAE one has
+ * `sae` for its body from the transaction sequence number on. */
+static enum nrf_wifi_status conn_auth(int type, const uint8_t *sae, uint16_t sae_len) {
+    struct nrf_wifi_umac_auth_info a = {0};
+    a.frequency = conn.frequency;
+    a.auth_type = type;
+    a.ssid.nrf_wifi_ssid_len = conn.ssid_len;
+    nrf70_os_memcpy(a.ssid.nrf_wifi_ssid, conn.ssid, conn.ssid_len);
+    nrf70_os_memcpy(a.nrf_wifi_bssid, conn_bssid(), 6);
+    if (sae) {
+        a.sae.sae_data_len = sae_len;
+        nrf70_os_memcpy(a.sae.sae_data, sae, sae_len);
+    }
+    enum nrf_wifi_status r = nrf_wifi_sys_fmac_auth(rpu_ctx(), vif_idx(), &a);
+    secure_zero(&a, sizeof(a));
+    return r;
+}
+/* Starts the supplicant, filling the RSN fields of the association request.
+ * On failure the connect attempt has been failed. */
+static int conn_supp_start(struct nrf_wifi_umac_assoc_info *a) {
     conn.assoc_ie_len = NRF70_SUPP_ASSOC_IE_MAX;
-    if (nrf70_supp_start(sta_mac, conn.found_bssid, conn.pmk, conn.mfp, akm_sha256, conn.rsn_ie,
-                         conn.rsn_ie_len, conn.rsnxe_len ? conn.rsnxe : 0, conn.rsnxe_len,
-                         conn.assoc_ie, &conn.assoc_ie_len)) {
+    if (nrf70_supp_start(sta_mac, conn.found_bssid, conn.pmk, conn.mfp, conn.akm,
+                         conn.group_cipher, conn.sae_h2e, conn.rsn_ie, conn.rsn_ie_len,
+                         conn.rsnxe_len ? conn.rsnxe : 0, conn.rsnxe_len, conn.assoc_ie,
+                         &conn.assoc_ie_len)) {
         conn_fail(1);
         return -1;
     }
     a->wpa_ie.ie_len = conn.assoc_ie_len;
     nrf70_os_memcpy(a->wpa_ie.ie, conn.assoc_ie, conn.assoc_ie_len);
     a->control_port = 1;
-    /* Whether MFP is actually used for this association, not the policy. */
-    a->use_mfp = conn.mfp == 2 || (conn.mfp == 1 && rsn.mfpc);
-    conn.use_mfp = a->use_mfp;
+    a->use_mfp = conn.use_mfp;
     return 0;
 }
 
@@ -1845,6 +1927,9 @@ static uint8_t conn_ready(void) {
         return conn.scan_fetch || conn.scan_done;
     case CONN_AUTH_WAIT:
         return conn.auth_fail || conn.auth_ok;
+    case CONN_SAE:
+        return conn.auth_fail || !conn.sae_wait || conn.sae_rx_count ||
+               (int32_t)(now_us() - conn.sae_deadline) >= 0;
     case CONN_ASSOC_WAIT:
         return conn.assoc_fail || conn.assoc_ok;
     case CONN_HANDSHAKE:
@@ -1865,16 +1950,6 @@ static uint32_t conn_step(void) {
         return 1;
     }
     switch (conn.state) {
-    case CONN_DERIVE: {
-        int32_t r = nrf70_supp_pbkdf2_step(conn.pmk);
-        if (r < 0)
-            conn_fail(1);
-        else if (r == 1) {
-            log_msg(1, "connect: PMK derived; fetching AP RSN IE");
-            conn.state = CONN_SCAN_START;
-        }
-        break;
-    }
     case CONN_SCAN_START: {
         /* Same over-copy contract as nrf70_facade_scan_start: the FMAC reads
          * sizeof(struct nrf_wifi_channel) per channel from this buffer, so
@@ -1927,25 +2002,26 @@ static uint32_t conn_step(void) {
                 log_msg(3, "connect: no AP RSN IE received");
                 conn_fail(1);
             } else
-                conn.state = CONN_AUTH_START;
+                conn_select();
         } else
             did = 0;
         break;
-    case CONN_AUTH_START: {
+    case CONN_DERIVE: {
+        int32_t r = nrf70_supp_pbkdf2_step(conn.pmk);
+        if (r < 0)
+            conn_fail(1);
+        else if (r == 1)
+            conn.state = CONN_AUTH_START;
+        break;
+    }
+    case CONN_AUTH_START:
         log_msg(1, "connect: authenticating");
-        struct nrf_wifi_umac_auth_info a = {0};
-        a.frequency = conn.frequency;
-        a.auth_type = NRF_WIFI_AUTHTYPE_OPEN_SYSTEM;
-        a.ssid.nrf_wifi_ssid_len = conn.ssid_len;
-        nrf70_os_memcpy(a.ssid.nrf_wifi_ssid, conn.ssid, conn.ssid_len);
-        nrf70_os_memcpy(a.nrf_wifi_bssid, conn_bssid(), 6);
         associated_frequency = conn.frequency;
-        if (nrf_wifi_sys_fmac_auth(rpu_ctx(), vif_idx(), &a) != NRF_WIFI_STATUS_SUCCESS)
+        if (conn_auth(NRF_WIFI_AUTHTYPE_OPEN_SYSTEM, 0, 0) != NRF_WIFI_STATUS_SUCCESS)
             conn_fail(1);
         else
             conn.state = CONN_AUTH_WAIT;
         break;
-    }
     case CONN_AUTH_WAIT:
         if (conn.auth_fail)
             conn.teardown = 1; /* AUTH event already carries the failure */
@@ -1955,6 +2031,50 @@ static uint32_t conn_step(void) {
         } else
             did = 0;
         break;
+    case CONN_SAE: {
+        struct sae_frame *rx = conn.sae_wait && conn.sae_rx_count ? &conn.sae_rx[0] : 0;
+        uint8_t out[NRF70_FACADE_MAX_SAE_FRAME_LEN];
+        uint16_t out_len = 0;
+        if (conn.auth_fail) {
+            conn.teardown = 1; /* AUTH event already carries the failure */
+            break;
+        }
+        if (conn.sae_wait && !rx) {
+            if ((int32_t)(now_us() - conn.sae_deadline) < 0) {
+                did = 0;
+                break;
+            }
+            log_msg(2, "connect: AP did not answer an SAE frame");
+            push_simple(NRF70_FACADE_EVENT_AUTH, NRF70_FACADE_IO);
+            conn_deauth(1);
+            conn.teardown = 1;
+            break;
+        }
+        int32_t r = platform->sae_step(platform->context, rx ? rx->data : 0, rx ? rx->length : 0,
+                                       out, &out_len);
+        if (rx) {
+            conn.sae_rx[0] = conn.sae_rx[1];
+            conn.sae_rx_count--;
+        }
+        conn.sae_wait = r == NRF70_FACADE_SAE_SEND || r == NRF70_FACADE_SAE_WAIT;
+        if (r == NRF70_FACADE_SAE_DONE) {
+            log_msg(1, "connect: SAE authenticated");
+            nrf70_os_memcpy(conn.pmk, out, NRF70_SUPP_PMK_LEN);
+            conn.state = CONN_SUPP_SETUP;
+        } else if (r == NRF70_FACADE_SAE_SEND && out_len <= sizeof(out) &&
+                   conn_auth(NRF_WIFI_AUTHTYPE_SAE, out, out_len) == NRF_WIFI_STATUS_SUCCESS) {
+            log_diag("connect: SAE frame sent: transaction=%u len=%u", out[0], out_len);
+            conn.sae_deadline = now_us() + CONN_SAE_REPLY_US;
+        } else if (r != NRF70_FACADE_SAE_BUSY && r != NRF70_FACADE_SAE_WAIT) {
+            /* A wrong password shows as a confirm the AP refuses, or as one of
+             * its own that does not verify. */
+            log_msg(3, "connect: SAE authentication failed");
+            conn_fail(1);
+            conn_deauth(1);
+        }
+        secure_zero(out, sizeof(out));
+        break;
+    }
     case CONN_SUPP_SETUP: {
         struct nrf_wifi_umac_assoc_info a = {0};
         if (conn.secured) {
@@ -2019,14 +2139,10 @@ int32_t nrf70_facade_connect_start(const struct nrf70_facade_connect_request *q)
     if (q->mfp > 2) return NRF70_FACADE_INVALID;
     if (q->security == NRF70_FACADE_SECURITY_OPEN) {
         if (q->credential_kind != NRF70_FACADE_CREDENTIAL_NONE) return NRF70_FACADE_INVALID;
-    } else if (q->security == NRF70_FACADE_SECURITY_WPA2_PSK ||
-               q->security == NRF70_FACADE_SECURITY_WPA2_PSK_SHA256) {
-        if (q->credential_kind == NRF70_FACADE_CREDENTIAL_PASSPHRASE) {
-            if (q->credential_len < 8 || q->credential_len > 63) return NRF70_FACADE_INVALID;
-        } else if (q->credential_kind == NRF70_FACADE_CREDENTIAL_PSK) {
-            if (q->credential_len != NRF70_SUPP_PMK_LEN) return NRF70_FACADE_INVALID;
-        } else
-            return NRF70_FACADE_INVALID;
+    } else if (q->credential_kind == NRF70_FACADE_CREDENTIAL_PASSPHRASE) {
+        if (q->credential_len < 8 || q->credential_len > 63) return NRF70_FACADE_INVALID;
+    } else if (q->credential_kind == NRF70_FACADE_CREDENTIAL_PSK) {
+        if (q->credential_len != NRF70_SUPP_PMK_LEN) return NRF70_FACADE_INVALID;
     } else
         return NRF70_FACADE_INVALID;
     conn_reset();
@@ -2038,18 +2154,10 @@ int32_t nrf70_facade_connect_start(const struct nrf70_facade_connect_request *q)
     nrf70_os_memcpy(conn.bssid, q->bssid, 6);
     conn.have_bssid = nrf70_os_memcmp(q->bssid, zero_bssid, 6) != 0;
     conn.frequency = q->frequency_mhz;
-    if (!conn.secured) {
-        conn.state = CONN_AUTH_START;
-    } else if (q->credential_kind == NRF70_FACADE_CREDENTIAL_PSK) {
-        nrf70_os_memcpy(conn.pmk, q->credential, NRF70_SUPP_PMK_LEN);
-        conn.state = CONN_SCAN_START;
-    } else {
-        if (nrf70_supp_pbkdf2_start(q->credential, q->credential_len, q->ssid, q->ssid_len)) {
-            conn_reset();
-            return NRF70_FACADE_INVALID;
-        }
-        conn.state = CONN_DERIVE;
-    }
+    conn.credential_kind = q->credential_kind;
+    conn.credential_len = q->credential_len;
+    nrf70_os_memcpy(conn.credential, q->credential, q->credential_len);
+    conn.state = conn.secured ? CONN_SCAN_START : CONN_AUTH_START;
     return 0;
 }
 int32_t nrf70_facade_connect_abort(uint16_t reason) {
@@ -2251,7 +2359,8 @@ uint32_t nrf70_facade_process(uint32_t budget) {
                 ran++;
                 did = 1;
             }
-        if (!did) break;
+        /* A step of SAE's arithmetic is long enough to be all a pass does. */
+        if (!did || (conn.state == CONN_SAE && !conn.sae_wait)) break;
     }
     return ran;
 }
@@ -2266,6 +2375,12 @@ uint32_t nrf70_facade_next_deadline_us(void) {
         if (tasklets[i].used && tasklets[i].pending) return 0;
     uint32_t n = now_us(), next = NRF70_FACADE_NO_DEADLINE;
     if (nrf70_supp_active()) next = nrf70_supp_eloop_next_us(n);
+    if (conn.state == CONN_SAE) {
+        /* Not ready, so waiting for the AP's answer to a frame. */
+        int32_t left = (int32_t)(conn.sae_deadline - n);
+        if (left <= 0) return 0;
+        if ((uint32_t)left < next) next = (uint32_t)left;
+    }
     for (unsigned i = 0; i < TIMER_SLOTS; i++) {
         if (!timers[i].used || !timers[i].armed) continue;
         int32_t left = (int32_t)(timers[i].deadline - n);

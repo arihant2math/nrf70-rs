@@ -1,7 +1,7 @@
 # nrf70-rs
 
 `no_std` Rust driver for the nRF7002 in system (FMAC) mode, with an
-embassy-net data plane and a WPA2-Personal supplicant.
+embassy-net data plane and a WPA2- and WPA3-Personal supplicant.
 
 - `nrf70`: safe async driver. See [`nrf70/README.md`](nrf70/README.md).
 - `nrf70-sys`: binding to Nordic's `nrf_wifi` and a hostap subset, vendored

@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: BSD-3-Clause */
 /* Host mock of the facade ABI. Connect validation must stay equivalent to
- * facade.c; the handshake is scripted: open -> AUTH/ASSOC/LINK, WPA2 with the
- * passphrase "wrong-password" -> AUTH/ASSOC/HANDSHAKE_FAILED(reason 23) and no
- * link, any other valid WPA2 credential -> AUTH/ASSOC/LINK, then
+ * facade.c; the handshake is scripted: open -> AUTH/ASSOC/LINK, secured with
+ * the passphrase "wrong-password" -> AUTH/ASSOC/HANDSHAKE_FAILED(reason 23) and
+ * no link, any other valid credential -> AUTH/ASSOC/LINK, then
  * PORT_AUTHORIZED on the next process() call. A link info request is answered
  * at once with -42 dBm and 54 Mbit/s. Transmitted frames loop back to RX. */
 #include "nrf70_facade.h"
@@ -138,17 +138,12 @@ int32_t nrf70_facade_connect_start(const struct nrf70_facade_connect_request *q)
     if (q->security == NRF70_FACADE_SECURITY_OPEN) {
         if (q->credential_kind != NRF70_FACADE_CREDENTIAL_NONE)
             return NRF70_FACADE_INVALID;
-    } else if (q->security == NRF70_FACADE_SECURITY_WPA2_PSK ||
-               q->security == NRF70_FACADE_SECURITY_WPA2_PSK_SHA256) {
-        if (q->credential_kind == NRF70_FACADE_CREDENTIAL_PASSPHRASE) {
-            if (q->credential_len < 8 || q->credential_len > 63)
-                return NRF70_FACADE_INVALID;
-        } else if (q->credential_kind == NRF70_FACADE_CREDENTIAL_PSK) {
-            if (q->credential_len != 32)
-                return NRF70_FACADE_INVALID;
-        } else {
+    } else if (q->credential_kind == NRF70_FACADE_CREDENTIAL_PASSPHRASE) {
+        if (q->credential_len < 8 || q->credential_len > 63)
             return NRF70_FACADE_INVALID;
-        }
+    } else if (q->credential_kind == NRF70_FACADE_CREDENTIAL_PSK) {
+        if (q->credential_len != 32)
+            return NRF70_FACADE_INVALID;
     } else {
         return NRF70_FACADE_INVALID;
     }

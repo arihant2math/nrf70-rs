@@ -24,6 +24,8 @@ pub const MAX_FRAME_LEN: usize = raw::NRF70_FACADE_MAX_FRAME_LEN as usize;
 pub const MAX_KEY_LEN: usize = raw::NRF70_FACADE_MAX_KEY_LEN as usize;
 pub const MAX_SEQ_LEN: usize = raw::NRF70_FACADE_MAX_SEQ_LEN as usize;
 pub const MAX_CREDENTIAL_LEN: usize = raw::NRF70_FACADE_MAX_CREDENTIAL_LEN as usize;
+/// An SAE Authentication frame's body, from its transaction sequence number on.
+pub const MAX_SAE_FRAME_LEN: usize = raw::NRF70_FACADE_MAX_SAE_FRAME_LEN as usize;
 /// Values for [`ConnectTarget::credential_kind`].
 pub const CREDENTIAL_NONE: u8 =
     raw::nrf70_facade_credential_kind_NRF70_FACADE_CREDENTIAL_NONE as u8;
@@ -306,6 +308,20 @@ stats_fields! {
     rx_dropped_unauthorized,
 }
 
+/// What an SAE exchange needs next.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SaeStep {
+    /// More work: step again.
+    Busy,
+    /// A frame of this length is to be sent, and the access point's next one
+    /// then stepped with.
+    Send(u16),
+    /// The access point's next frame is to be stepped with.
+    Wait,
+    /// The output starts with the 32-byte PMK.
+    Done,
+}
+
 /// Contract implemented by the safe crate's single, thread-mode platform owner.
 /// Implementations must not call back into this crate from any method.
 ///
@@ -338,6 +354,29 @@ pub unsafe trait Platform: Sync {
     /// `message` must be null or point to a valid, nul-terminated string for
     /// the duration of this call.
     unsafe fn fatal(&self, _reason: i32, _message: *const c_char) {}
+    /// Begins an SAE exchange, WPA3-Personal's, with the access point at
+    /// `peer`, abandoning any other. `h2e` has the password element derived
+    /// by hash-to-element, and otherwise by hunting and pecking. Returns
+    /// whether it could; a platform without SAE cannot join an access point
+    /// that offers nothing else.
+    fn sae_start(
+        &self,
+        _password: &[u8],
+        _ssid: &[u8],
+        _own: [u8; 6],
+        _peer: [u8; 6],
+        _h2e: bool,
+    ) -> bool {
+        false
+    }
+    /// Does a bounded amount of work on the exchange. `rx` is the access
+    /// point's frame if the last step asked for one, and is otherwise empty.
+    /// `None` fails the exchange. Either that or [`SaeStep::Done`] ends it.
+    fn sae_step(&self, _rx: &[u8], _out: &mut [u8; MAX_SAE_FRAME_LEN]) -> Option<SaeStep> {
+        None
+    }
+    /// Abandons the exchange, if there is one, and clears its secrets.
+    fn sae_stop(&self) {}
 }
 struct Slot(UnsafeCell<Option<&'static dyn Platform>>);
 unsafe impl Sync for Slot {}
@@ -404,6 +443,60 @@ unsafe extern "C" fn fatal(_: *mut c_void, r: i32, m: *const c_char) {
     // SAFETY: the facade owns `m` and guarantees a valid C string for this call.
     unsafe { platform().fatal(r, m) }
 }
+unsafe extern "C" fn sae_start(
+    _: *mut c_void,
+    password: *const u8,
+    password_len: u8,
+    ssid: *const u8,
+    ssid_len: u8,
+    own: *const u8,
+    peer: *const u8,
+    h2e: u8,
+) -> i32 {
+    // SAFETY: the facade passes its own buffers of these lengths, and two
+    // station addresses.
+    let started = unsafe {
+        platform().sae_start(
+            slice::from_raw_parts(password, password_len.into()),
+            slice::from_raw_parts(ssid, ssid_len.into()),
+            *own.cast(),
+            *peer.cast(),
+            h2e != 0,
+        )
+    };
+    if started { 0 } else { -1 }
+}
+unsafe extern "C" fn sae_step(
+    _: *mut c_void,
+    rx: *const u8,
+    rx_len: u16,
+    out: *mut u8,
+    out_len: *mut u16,
+) -> i32 {
+    // SAFETY: the facade passes a frame of `rx_len` bytes unless that is zero,
+    // and room for the largest frame.
+    let (rx, out) = unsafe {
+        let rx = if rx_len == 0 {
+            &[]
+        } else {
+            slice::from_raw_parts(rx, rx_len.into())
+        };
+        (rx, &mut *out.cast())
+    };
+    (match platform().sae_step(rx, out) {
+        Some(SaeStep::Busy) => raw::nrf70_facade_sae_step_NRF70_FACADE_SAE_BUSY,
+        Some(SaeStep::Send(len)) => {
+            unsafe { *out_len = len };
+            raw::nrf70_facade_sae_step_NRF70_FACADE_SAE_SEND
+        }
+        Some(SaeStep::Wait) => raw::nrf70_facade_sae_step_NRF70_FACADE_SAE_WAIT,
+        Some(SaeStep::Done) => raw::nrf70_facade_sae_step_NRF70_FACADE_SAE_DONE,
+        None => return -1,
+    }) as i32
+}
+unsafe extern "C" fn sae_stop(_: *mut c_void) {
+    platform().sae_stop()
+}
 struct Ops(raw::nrf70_facade_platform_ops);
 unsafe impl Sync for Ops {}
 static OPS: Ops = Ops(raw::nrf70_facade_platform_ops {
@@ -428,6 +521,9 @@ static OPS: Ops = Ops(raw::nrf70_facade_platform_ops {
     host_irq_active: Some(irq),
     log: Some(log),
     fatal: Some(fatal),
+    sae_start: Some(sae_start),
+    sae_step: Some(sae_step),
+    sae_stop: Some(sae_stop),
 });
 
 fn result(code: i32) -> Result<(), Status> {

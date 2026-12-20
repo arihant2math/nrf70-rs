@@ -15,6 +15,10 @@
 #define NRF70_SUPP_ASSOC_IE_MAX       64u
 #define NRF70_SUPP_PBKDF2_SLICE_ITERS 256u
 
+/* The types, under 00-0F-AC, of the suites nrf70_supp_start can be set up with. */
+enum { NRF70_SUPP_AKM_PSK = 2, NRF70_SUPP_AKM_PSK_SHA256 = 6, NRF70_SUPP_AKM_SAE = 8 };
+enum { NRF70_SUPP_CIPHER_TKIP = 2, NRF70_SUPP_CIPHER_CCMP = 4 };
+
 /* Implemented in supplicant.c, called by facade.c. */
 
 /* Sliced PBKDF2-SHA1 (4096 iterations, 2 blocks). start copies and owns a
@@ -26,15 +30,18 @@ int32_t nrf70_supp_pbkdf2_start(const uint8_t *passphrase, uint8_t passphrase_le
  * negative on misuse. */
 int32_t nrf70_supp_pbkdf2_step(uint8_t pmk_out[NRF70_SUPP_PMK_LEN]);
 
-/* Creates the wpa_sm session (WPA2-PSK/CCMP, RSN only) and writes the
- * association RSN IE to assoc_ie_out (capacity NRF70_SUPP_ASSOC_IE_MAX,
- * *assoc_ie_len in/out). akm_sha256!=0 selects PSK-SHA256 (00-0F-AC:6);
- * mfp>0 enables BIP-CMAC-128 so the IGTK is installed. The caller zeroizes
- * its pmk copy after this returns. */
+/* Creates the wpa_sm session (RSN only, CCMP pairwise) and writes the
+ * association RSN IE, and the RSNXE if there is to be one, to assoc_ie_out
+ * (capacity NRF70_SUPP_ASSOC_IE_MAX, *assoc_ie_len in/out). akm and
+ * group_cipher are suite types from above; sae_h2e!=0 says an SAE
+ * authentication derived its password element by hash-to-element. mfp>0
+ * enables BIP-CMAC-128 so the IGTK is installed. The caller zeroizes its pmk
+ * copy after this returns. */
 int32_t nrf70_supp_start(const uint8_t own_addr[6], const uint8_t bssid[6],
-                         const uint8_t pmk[NRF70_SUPP_PMK_LEN], uint8_t mfp, uint8_t akm_sha256,
-                         const uint8_t *ap_rsn_ie, uint16_t ap_rsn_ie_len, const uint8_t *ap_rsnxe,
-                         uint16_t ap_rsnxe_len, uint8_t *assoc_ie_out, uint16_t *assoc_ie_len);
+                         const uint8_t pmk[NRF70_SUPP_PMK_LEN], uint8_t mfp, uint8_t akm,
+                         uint8_t group_cipher, uint8_t sae_h2e, const uint8_t *ap_rsn_ie,
+                         uint16_t ap_rsn_ie_len, const uint8_t *ap_rsnxe, uint16_t ap_rsnxe_len,
+                         uint8_t *assoc_ie_out, uint16_t *assoc_ie_len);
 void nrf70_supp_notify_assoc(const uint8_t bssid[6]);
 /* frame points at the 802.1X header (Ethernet header already stripped). */
 void nrf70_supp_rx_eapol(const uint8_t src[6], const uint8_t *frame, uint16_t len);
@@ -57,7 +64,7 @@ uint8_t nrf70_supp_host_random_u8(void);
 /* pairwise!=0: peer is the BSSID, KEYTYPE_PAIRWISE. pairwise==0: group key,
  * installed with a NULL MAC and then set as the default multicast key
  * (is_mgmt!=0 marks an IGTK: default management key instead). seq is the
- * little-endian RSC (6 bytes for CCMP) or empty. */
+ * little-endian RSC (6 bytes for CCMP and TKIP) or empty. */
 int32_t nrf70_supp_host_add_key(uint8_t pairwise, const uint8_t peer[6], uint8_t key_idx,
                                 uint32_t cipher_suite, const uint8_t *key, uint16_t key_len,
                                 const uint8_t *seq, uint16_t seq_len, uint8_t is_mgmt);

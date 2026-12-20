@@ -9,13 +9,15 @@
 extern "C" {
 #endif
 
-#define NRF70_FACADE_ABI_VERSION 3u
+#define NRF70_FACADE_ABI_VERSION 4u
 #define NRF70_FACADE_MAX_CHANNELS 32u
 #define NRF70_FACADE_MAX_SSID_LEN 32u
 #define NRF70_FACADE_MAX_FRAME_LEN 1514u
 #define NRF70_FACADE_MAX_KEY_LEN 64u
 #define NRF70_FACADE_MAX_SEQ_LEN 16u
 #define NRF70_FACADE_MAX_CREDENTIAL_LEN 64u
+/* An SAE Authentication frame's body, from its transaction sequence number on. */
+#define NRF70_FACADE_MAX_SAE_FRAME_LEN 256u
 /* nrf70_facade_next_deadline_us: nothing is scheduled. */
 #define NRF70_FACADE_NO_DEADLINE 0xFFFFFFFFu
 
@@ -103,8 +105,8 @@ struct nrf70_facade_scan_result {
 
 enum nrf70_facade_credential_kind {
     NRF70_FACADE_CREDENTIAL_NONE = 0,       /* open network */
-    NRF70_FACADE_CREDENTIAL_PASSPHRASE = 1, /* 8..63 byte WPA2 passphrase */
-    NRF70_FACADE_CREDENTIAL_PSK = 2         /* raw 32-byte PMK */
+    NRF70_FACADE_CREDENTIAL_PASSPHRASE = 1, /* 8..63 byte WPA2 passphrase or WPA3 password */
+    NRF70_FACADE_CREDENTIAL_PSK = 2         /* raw 32-byte WPA2 PMK */
 };
 
 enum nrf70_facade_mfp {
@@ -114,15 +116,17 @@ enum nrf70_facade_mfp {
 };
 
 /* One connect target. The caller zeroizes its copy after the call returns;
- * the facade zeroizes every internal credential copy when the PMK has been
- * derived and on session teardown. The PMK itself lives in the supplicant
- * for rekeying and is cleared on disconnect, abort, reset, and deinit. */
+ * the facade zeroizes every internal credential copy once the AP's RSN IE has
+ * settled what derives the PMK from it, and on session teardown. The PMK
+ * itself lives in the supplicant for rekeying and is cleared on disconnect,
+ * abort, reset, and deinit. */
 struct nrf70_facade_connect_request {
     uint8_t ssid_len;
     uint8_t ssid[NRF70_FACADE_MAX_SSID_LEN];
     uint8_t bssid[6];
     uint16_t frequency_mhz;
-    uint8_t security;        /* enum nrf70_facade_security: OPEN or WPA2_PSK(_SHA256) */
+    uint8_t security;        /* enum nrf70_facade_security: OPEN, or any other for
+                              * what the AP's RSN IE and the credential allow */
     uint8_t mfp;             /* enum nrf70_facade_mfp */
     uint8_t credential_kind; /* enum nrf70_facade_credential_kind */
     uint8_t credential_len;
@@ -216,6 +220,14 @@ struct nrf70_facade_stats {
     uint32_t rx_dropped_unauthorized;
 };
 
+/* What sae_step asks for next; a negative result fails the exchange. */
+enum nrf70_facade_sae_step {
+    NRF70_FACADE_SAE_BUSY = 0, /* call again */
+    NRF70_FACADE_SAE_SEND = 1, /* send out[0..*out_len), then call with the AP's next frame */
+    NRF70_FACADE_SAE_WAIT = 2, /* call with the AP's next frame */
+    NRF70_FACADE_SAE_DONE = 3  /* out starts with the 32-byte PMK */
+};
+
 /* All callbacks are synchronous and are called only by the serialized driver task,
  * except host_irq_active, which must only sample the GPIO. */
 struct nrf70_facade_platform_ops {
@@ -240,6 +252,18 @@ struct nrf70_facade_platform_ops {
     uint8_t (*host_irq_active)(void *context);
     void (*log)(void *context, uint8_t level, const char *message);
     void (*fatal)(void *context, int32_t reason, const char *message);
+    /* SAE, WPA3-Personal's key exchange, is the host's to compute. sae_start
+     * begins an exchange with the AP at peer, by hash-to-element if h2e and
+     * hunting and pecking otherwise; sae_stop ends it and clears its secrets.
+     * sae_step does a bounded amount of work on it and returns an enum
+     * nrf70_facade_sae_step. rx is the AP's frame when the last step asked
+     * for one, and out has room for NRF70_FACADE_MAX_SAE_FRAME_LEN bytes. */
+    int32_t (*sae_start)(void *context, const uint8_t *password, uint8_t password_len,
+                         const uint8_t *ssid, uint8_t ssid_len, const uint8_t own[6],
+                         const uint8_t peer[6], uint8_t h2e);
+    int32_t (*sae_step)(void *context, const uint8_t *rx, uint16_t rx_len, uint8_t *out,
+                        uint16_t *out_len);
+    void (*sae_stop)(void *context);
 };
 
 int32_t nrf70_facade_init(const struct nrf70_facade_platform_ops *ops,
@@ -249,12 +273,13 @@ int32_t nrf70_facade_reset(const uint8_t mac[6], const uint8_t country[2]);
 int32_t nrf70_facade_set_country(const uint8_t country[2]);
 int32_t nrf70_facade_scan_start(const struct nrf70_facade_scan_request *request);
 int32_t nrf70_facade_scan_cancel(void);
-/* Starts the connect state machine: PMK derivation (sliced across process
- * calls), a connect-reason scan that captures the AP RSN IE, authenticate,
- * associate with the supplicant's RSN IE and a host-controlled port, then the
- * 4-way handshake driven by EAPOL frames. Completion is signalled by
- * PORT_AUTHORIZED (secured) or LINK up (open); failure by HANDSHAKE_FAILED,
- * AUTH/ASSOC with nonzero status, or DISCONNECTED. */
+/* Starts the connect state machine: a connect-reason scan that captures the
+ * AP RSN IE, PMK derivation (sliced across process calls) by PBKDF2 before an
+ * open-system authentication or by an SAE one, association with the
+ * supplicant's RSN IE and a host-controlled port, then the 4-way handshake
+ * driven by EAPOL frames. Completion is signalled by PORT_AUTHORIZED
+ * (secured) or LINK up (open); failure by HANDSHAKE_FAILED, AUTH/ASSOC with
+ * nonzero status, or DISCONNECTED. */
 int32_t nrf70_facade_connect_start(const struct nrf70_facade_connect_request *request);
 /* Cancels a pending or completed connect: tears down supplicant state,
  * zeroizes secrets, and deauthenticates if the radio is associated. */

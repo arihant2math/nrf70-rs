@@ -4,7 +4,7 @@ The selected `nrf70-bm` and `nrf_wifi` source files identify themselves as
 BSD-3-Clause. Copyright remains with Nordic Semiconductor ASA and the respective
 contributors. Preserve those file headers in source distributions.
 
-The WPA2-Personal supplicant subset is built from the `hostap`
+The WPA2- and WPA3-Personal supplicant subset is built from the `hostap`
 (wpa_supplicant/hostapd) project, vendored at `vendor/hostap`. hostap was
 historically dual-licensed BSD/GPLv2; we use it under the BSD option. The
 project's `COPYING` file states: "This software was previously distributed

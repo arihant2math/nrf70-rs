@@ -21,5 +21,9 @@ embassy-sync = "0.8"
 embassy-time = { version = "0.5", default-features = false }
 embedded-hal = "1.0"
 heapless = "0.9"
+hkdf = "0.13"
+hmac = { version = "0.13", features = ["zeroize"] }
 nrf70-sys = { path = "../nrf70-sys" }
+p256 = { version = "0.14", default-features = false, features = ["hash2curve"] }
+sha2 = { version = "0.11", default-features = false, features = ["zeroize"] }
 zeroize = { version = "1", default-features = false }
